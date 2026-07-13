@@ -17,6 +17,7 @@ def run_mission(video_path, model_path, headless=False):
     fps = 0
     frame_count = 0
     start_time = time.time()
+    verify_timer = 0.0  # Son YOLO doğrulama zamanı (LOCKED modu için)
     
     try:
         while vs.more():
@@ -25,20 +26,46 @@ def run_mission(video_path, model_path, headless=False):
             if not grabbed or frame is None:
                 continue
                 
-            # Görüntü ekrana sığsın ve FPS artsın diye yeniden boyutlandır
-            # Yüksek çözünürlüklü videolarda cv2.imshow görüntüyü kırpar, bu yüzden kutu kaymış gibi görünür.
+            # Jetson optimizasyonu: Hedef genişlik 960px (1280'den düşürüldü)
+            # INTER_NEAREST: En hızlı interpolasyon yöntemi
             h, w = frame.shape[:2]
-            if w > 1280:
-                scale = 1280 / w
-                frame = cv2.resize(frame, (1280, int(h * scale)))
+            if w > 960:
+                scale = 960 / w
+                frame = cv2.resize(frame, (960, int(h * scale)), interpolation=cv2.INTER_NEAREST)
             
             # Tracker işleme (Kare Atlama / Frame Skipping)
-            # Sadece 2 karede 1 YOLO'yu çalıştır. Diğer karelerde eski tespit verisini çizdir.
-            if frame_count % 2 == 0:
+            # Her 5 karede 1 YOLO'yu çalıştır. Diğer karelerde optik akış ile güncelle.
+            # NOT: 8'e çıkarmak kutuyu geride bırakıyor, 5 en iyi denge noktası.
+            if frame_count % 5 == 0:
                 state, locked_bbox, all_bboxes, yellow_box, elapsed = tracker_system.process_frame(frame)
+                # LOCKED durumuna yeni girildiyse doğrulama saatini sıfırla
+                if state == "LOCKED" and verify_timer == 0.0:
+                    verify_timer = time.time()
             elif 'yellow_box' not in locals():
                 # Eğer ilk karede process_frame çalışmadıysa boş değerler ata
                 state, locked_bbox, all_bboxes, yellow_box, elapsed = "NO_TARGET", None, [], (0,0,0,0), 0.0
+            else:
+                # ---- Optik Akış: YOLO olmayan karelerde bbox'ları güncelle ----
+                all_bboxes = tracker_system.update_with_flow(frame)
+                locked_bbox = tracker_system.locked_bbox
+                if state in ["LOCKING", "LOCKED"] and tracker_system.lock_start_time > 0:
+                    elapsed = time.time() - tracker_system.lock_start_time
+            
+            # --- LOCKED doğrulama: her 3 saniyede YOLO ile kilitlenen alanı kontrol et ---
+            if state == "LOCKED" and verify_timer > 0.0 and (time.time() - verify_timer) >= 3.0:
+                verified = tracker_system.verify_lock(frame)
+                verify_timer = time.time()  # zamanlayıcıyı sıfırla
+                if not verified:
+                    # Doğrulama başarısız → kilidi serbest bırak
+                    state = "NO_TARGET"
+                    locked_bbox = None
+                    all_bboxes = []
+                    elapsed = 0.0
+                    verify_timer = 0.0
+            
+            # LOCKED değilse doğrulama saatini sıfırla
+            if state != "LOCKED":
+                verify_timer = 0.0
             
             # Sonuçları ekrana çizdir (Headless mod kapalıysa)
             if not headless:
@@ -80,11 +107,11 @@ def run_mission(video_path, model_path, headless=False):
                         tx = cx - tw // 2
                         ty = cy + th // 2
                         
-                        # ID yazısını merkeze, Hн'nin hemen altına ekleyelim
+                        # ID yazısını kutunun SAĞ ALT köşesine yaz
                         id_text = f"ID:{track_id}"
                         id_tsize, _ = cv2.getTextSize(id_text, font, 0.4, 1)
-                        id_tx = cx - id_tsize[0] // 2
-                        id_ty = ty + id_tsize[1] + 5
+                        id_tx = bx + bw - id_tsize[0]  # sağa hizala
+                        id_ty = by + bh + id_tsize[1] + 3  # kutunun hemen altı
                         
                         cv2.putText(frame, text_hh, (tx, ty), font, font_scale_hh, (255, 255, 255), thickness_hh)
                         cv2.putText(frame, id_text, (id_tx, id_ty), font, 0.4, (255, 255, 255), 1)
@@ -101,10 +128,14 @@ def run_mission(video_path, model_path, headless=False):
                             # Kilitlenme devam ediyor (Kırmızı)
                             cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 0, 255), 2)
                             cv2.putText(frame, "AH", (bx, by - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-                            
-                            timer_text = f"{elapsed:.1f}s"
-                            cv2.putText(frame, timer_text, (bx, by - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
                             cv2.putText(frame, "MOD: KILITLENIYOR...", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 1)
+                            
+                            # Saniyeyi sarı kutunun SAĞ ÜSTÜNE yaz
+                            timer_text = f"{elapsed:.1f}s"
+                            (tw, th), _ = cv2.getTextSize(timer_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                            timer_x = yx2 - tw  # sağa hizala
+                            timer_y = yy1 - 6   # kutunun hemen üstü
+                            cv2.putText(frame, timer_text, (timer_x, timer_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
                             
                             # Kilitlenme sırasında 'id kilitlendi' yazısını gösterme, sadece 4 saniye dolunca gösterilecek
                             
@@ -112,10 +143,14 @@ def run_mission(video_path, model_path, headless=False):
                             # Kilitlenme tamamlandı (Tespit rengine/Turuncu'ya dönsün, 'ayni siha' yazsın)
                             cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 165, 255), 2)
                             cv2.putText(frame, "ayni siha", (bx, by - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
-                            
-                            timer_text = "4.0s+"
-                            cv2.putText(frame, timer_text, (bx, by - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
                             cv2.putText(frame, "MOD: KILITLI", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 1)
+                            
+                            # # Saniyeyi sarı kutunun SAĞ ÜSTÜNE yaz (sabit 4.0s+)
+                            # timer_text = "4.0s+"
+                            # (tw, th), _ = cv2.getTextSize(timer_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                            # timer_x = yx2 - tw  # sağa hizala
+                            # timer_y = yy1 - 6   # kutunun hemen üstü
+                            # cv2.putText(frame, timer_text, (timer_x, timer_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
                             
                             # Sol tarafa kilitlenilen id'yi yazdır
                             cv2.putText(frame, f"id:{lid} kilitlendi", (0, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
