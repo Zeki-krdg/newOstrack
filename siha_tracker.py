@@ -13,6 +13,8 @@ class SihaTracker:
         # Zamanlayıcı değişkenleri
         self.lock_start_time = 0
         self.lock_duration = 4.0 # Saniye
+        self.locking_target_id = None  # Kilitlenme sırasında takip edilen SİHA'nın ID'si
+        self.last_locked_target_id = None # Art arda aynı İHA'ya kilitlenmeyi önlemek için
         # Özel Tracker Değişkenleri
         self.active_tracks = {}
         self.next_id = 1
@@ -38,14 +40,50 @@ class SihaTracker:
         
         return (x1, y1, x2, y2)
         
-    def is_inside(self, target_box, yellow_box):
-        # target_box (YOLO): [x1, y1, x2, y2]
-        # yellow_box: [x1, y1, x2, y2]
+    def is_center_inside(self, target_box, region_box):
+        """Hedefin MERKEZİ belirtilen bölgenin içinde mi kontrol eder.
+        Teknofest kuralı: Kilitlenme dörtgeninin ve hedef İHA (HH)'nın merkezi,
+        hedef vuruş alanı içerisinde olmalıdır."""
         tx1, ty1, tx2, ty2 = target_box
-        yx1, yy1, yx2, yy2 = yellow_box
+        rx1, ry1, rx2, ry2 = region_box
         
-        # Hedef kutusu %100 sarı kutunun içinde mi?
-        return (tx1 >= yx1 and ty1 >= yy1 and tx2 <= yx2 and ty2 <= yy2)
+        # Hedefin merkez noktası
+        cx = (tx1 + tx2) / 2
+        cy = (ty1 + ty2) / 2
+        
+        return (rx1 <= cx <= rx2) and (ry1 <= cy <= ry2)
+
+    def containment_ratio(self, container_box, target_box):
+        """Container kutusunun target kutusunun yüzde kaçını kapsadığını hesaplar.
+        Teknofest kuralı: Kilitlenme dörtgeni hedefin en az %90'ını içermelidir."""
+        cx1 = max(container_box[0], target_box[0])
+        cy1 = max(container_box[1], target_box[1])
+        cx2 = min(container_box[2], target_box[2])
+        cy2 = min(container_box[3], target_box[3])
+        
+        if cx2 <= cx1 or cy2 <= cy1:
+            return 0.0  # Örtüşme yok
+        
+        intersection = (cx2 - cx1) * (cy2 - cy1)
+        target_area = (target_box[2] - target_box[0]) * (target_box[3] - target_box[1])
+        
+        if target_area <= 0:
+            return 0.0
+        
+        return intersection / target_area
+
+    def is_large_enough(self, target_box, frame_w, frame_h, min_ratio=0.05):
+        """Rakip İHA'nın görüntüsü ekranın yatay veya dikey ekseninin
+        en az %5'ini kaplıyor mu kontrol eder.
+        En az bir eksende eşiği geçmesi yeterlidir."""
+        tx1, ty1, tx2, ty2 = target_box
+        bbox_w = tx2 - tx1
+        bbox_h = ty2 - ty1
+        
+        width_ratio = bbox_w / frame_w
+        height_ratio = bbox_h / frame_h
+        
+        return (width_ratio >= min_ratio) or (height_ratio >= min_ratio)
 
     def process_frame(self, frame):
         h, w, _ = frame.shape
@@ -106,16 +144,33 @@ class SihaTracker:
             self.state = "NO_TARGET"
             self.locked_bbox = None
             self.lock_start_time = 0
+            self.locking_target_id = None
             return self.state, self.locked_bbox, all_bboxes, yellow_box, 0.0
             
-        # Sarı kutu içindeki hedefler arasından YOLO güven skoru en yüksek olanı seç
+        # Teknofest Kuralları ile hedef seçimi:
+        # 1. HH merkezi AV (sarı kutu) içinde olmalı
+        # 2. AH (kilitlenme dörtgeni) hedefin en az %90'ını içermeli
+        # 3. HH merkezi AH içinde olmalı
+        # 4. Hedef ekranın en az %5'ini kaplamalı
+        # 5. Art arda aynı hedefe kilitlenilemez
+        # Not: Mevcut uygulamada AH = YOLO bbox olduğu için kurallar 2 ve 3 otomatik sağlanır.
         target = None
         best_conf = -1.0
         for item in all_bboxes:
-            if self.is_inside(item["coords"], yellow_box):
-                if item["conf"] > best_conf:
-                    best_conf = item["conf"]
-                    target = item
+            # Kural 5: Art arda aynı hedefe kilitlenmeyi engelle
+            if item["id"] == self.last_locked_target_id:
+                continue
+                
+            coords = item["coords"]
+            # Kural 1: HH merkezi AV içinde mi?
+            if not self.is_center_inside(coords, yellow_box):
+                continue
+            # Kural 4: Yeterli büyüklükte mi?
+            if not self.is_large_enough(coords, w, h):
+                continue
+            if item["conf"] > best_conf:
+                best_conf = item["conf"]
+                target = item
                 
         if target is not None:
             # Hedef içerde
@@ -126,14 +181,21 @@ class SihaTracker:
                                 target["id"])
                                 
             if self.state in ["NO_TARGET", "DETECTED"]:
-                # Yeni girdi, sayacı başlat
+                # Yeni girdi, sayaıcı başlat
                 self.state = "LOCKING"
                 self.lock_start_time = time.time()
+                self.locking_target_id = target["id"]
             elif self.state == "LOCKING":
-                # Zaten içerde, süreyi kontrol et
-                elapsed = time.time() - self.lock_start_time
-                if elapsed >= self.lock_duration:
-                    self.state = "LOCKED"
+                # Hedef ID değiştiyse sayacı sıfırla (farklı SİHA'ya atlama engeli)
+                if target["id"] != self.locking_target_id:
+                    self.lock_start_time = time.time()
+                    self.locking_target_id = target["id"]
+                else:
+                    # Aynı SİHA, süreyi kontrol et
+                    elapsed = time.time() - self.lock_start_time
+                    if elapsed >= self.lock_duration:
+                        self.state = "LOCKED"
+                        self.last_locked_target_id = self.locking_target_id
             elif self.state == "LOCKED":
                 # Kilitlenme süresi çoktan doldu, kilitli kalmaya devam et
                 pass
@@ -141,7 +203,8 @@ class SihaTracker:
             # Hedefler bulundu ama hiçbiri Sarı Kutunun tam içinde değil
             self.state = "DETECTED"
             self.locked_bbox = None
-            self.lock_start_time = 0 # Dışarı çıktığı an sayacı sıfırla
+            self.lock_start_time = 0
+            self.locking_target_id = None  # Dışarı çıktı, hedef ID'yi sifirla
             
         elapsed = 0.0
         if self.state in ["LOCKING", "LOCKED"]:

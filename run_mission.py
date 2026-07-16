@@ -69,6 +69,11 @@ def run_mission(video_path, model_path, headless=False):
             
             # Sonuçları ekrana çizdir (Headless mod kapalıysa)
             if not headless:
+                # 0. AK: Kamera Görüş Alanı (Yeşil dikdörtgen - ekranın kenarı)
+                frame_h, frame_w = frame.shape[:2]
+                cv2.rectangle(frame, (0, 0), (frame_w - 1, frame_h - 1), (0, 255, 0), 3)
+                cv2.putText(frame, "AK", (5, frame_h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                
                 # 1. Sabit Sarı Kutuyu Çiz (Hedef Vuruş Alanı)
                 yx1, yy1, yx2, yy2 = yellow_box
                 cv2.rectangle(frame, (yx1, yy1), (yx2, yy2), (0, 255, 255), 2)
@@ -94,7 +99,7 @@ def run_mission(video_path, model_path, headless=False):
                                 is_locked_target = True
                         
                         # SİHA'nın (Hedef Hava Aracı) tam ortasına beyaz "Hн" yaz
-                        text_hh = "hh"
+                        text_hh = "HH"
                         font = cv2.FONT_HERSHEY_SIMPLEX
                         font_scale_hh = 0.5
                         thickness_hh = 1
