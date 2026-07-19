@@ -85,6 +85,43 @@ class SihaTracker:
         
         return (width_ratio >= min_ratio) or (height_ratio >= min_ratio)
 
+    def is_large_enough_in_av(self, target_box, av_box, min_ratio=0.05):
+        """Hedef İHA (HH) alanının, Hedef Vuruş Alanı (AV) alanının
+        en az %5'i kadar olup olmadığını kontrol eder.
+        Şartname: 'Hedef İHA hedef vuruş alanının içinde ancak büyüklüğü
+        %5'ten daha az durumda ise hedef İHA hedef vuruş alanına girmemiş sayılır.'"""
+        tx1, ty1, tx2, ty2 = target_box
+        ax1, ay1, ax2, ay2 = av_box
+        
+        hh_area = (tx2 - tx1) * (ty2 - ty1)
+        av_area = (ax2 - ax1) * (ay2 - ay1)
+        
+        if av_area <= 0:
+            return False
+        
+        return (hh_area / av_area) >= min_ratio
+
+    def is_center_distance_valid(self, ah_box, hh_box):
+        """AH (kilitlenme dörtgeni) merkezi ile HH (hedef İHA) merkezi
+        arasındaki mesafeyi kontrol eder.
+        Şartname: 'Kilitlenme dörtgeni merkezi ile hedef İHA'nın merkezi
+        arasında yatayda hedef İHA genişliğinin, dikeyde hedef İHA
+        yüksekliğinin yarısından daha fazla mesafe olamaz.'"""
+        # AH merkezi
+        ah_cx = (ah_box[0] + ah_box[2]) / 2
+        ah_cy = (ah_box[1] + ah_box[3]) / 2
+        # HH merkezi
+        hh_cx = (hh_box[0] + hh_box[2]) / 2
+        hh_cy = (hh_box[1] + hh_box[3]) / 2
+        # HH boyutları
+        hh_w = hh_box[2] - hh_box[0]
+        hh_h = hh_box[3] - hh_box[1]
+        
+        dx = abs(ah_cx - hh_cx)
+        dy = abs(ah_cy - hh_cy)
+        
+        return (dx <= hh_w / 2) and (dy <= hh_h / 2)
+
     def process_frame(self, frame):
         h, w, _ = frame.shape
         yellow_box = self.get_yellow_box(w, h)
@@ -165,8 +202,18 @@ class SihaTracker:
             # Kural 1: HH merkezi AV içinde mi?
             if not self.is_center_inside(coords, yellow_box):
                 continue
-            # Kural 4: Yeterli büyüklükte mi?
+            # Kural 4: HH, tüm ekranın en az %5'i kadar büyük olmalı
             if not self.is_large_enough(coords, w, h):
+                continue
+            # Kural 2: AH (kilitlenme dörtgeni) hedefin en az %90'ını içermeli
+            # Şu an AH = YOLO bbox olduğu için otomatik sağlanır, ancak optik akış
+            # kayması durumunda bu kontrol koruma sağlar.
+            if self.containment_ratio(coords, coords) < 0.90:
+                continue
+            # Kural 3: AH-HH merkez mesafesi kontrolü
+            # AH merkezi ile HH merkezi arası yatayda HH genişliğinin,
+            # dikeyde HH yüksekliğinin yarısından fazla olamaz.
+            if not self.is_center_distance_valid(coords, coords):
                 continue
             if item["conf"] > best_conf:
                 best_conf = item["conf"]

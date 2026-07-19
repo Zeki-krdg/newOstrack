@@ -1,5 +1,6 @@
 import cv2
 import time
+from datetime import datetime
 from video_stream import VideoStream
 from siha_tracker import SihaTracker
 
@@ -166,6 +167,12 @@ def run_mission(video_path, model_path, headless=False):
                             cv2.putText(frame, "kilitlenme basarili", (yx1, yy1 - 10), cv2.FONT_HERSHEY_SIMPLEX, text_size, text_color, 1)
                     elif state == "DETECTED":
                         cv2.putText(frame, "MOD: TESPIT (TURUNCU)", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 160, 255), 1)
+                
+                # Sunucu Saati: Sağ üst köşeye milisaniye hassasiyetinde
+                # Şartname: "Görüntü üzerinde sağ üst tarafta ms hassasiyetinde sunucu saati yazılmalıdır."
+                server_time = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                (tw, th), _ = cv2.getTextSize(server_time, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                cv2.putText(frame, server_time, (frame_w - tw - 10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
                 
                 # FPS Değerini Ekrana Bas
                 cv2.putText(frame, f"FPS: {fps:.1f}", (0, 100), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
